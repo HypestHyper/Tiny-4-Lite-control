@@ -177,7 +177,8 @@ xdotool mousemove --window "$WINDOW" 210 843 click 1; sleep 0.5      # Tilt -1°
 shot step-buttons
 stop_app
 grep -q -- '--set-ctrl=pan_absolute=3600' "$OUT/step.commands.log" || fail "Pan +1° did not send a one-degree pan step"
-grep -q -- '--set-ctrl=tilt_absolute=-3600' "$OUT/step.commands.log" || fail "Tilt -1° did not send a one-degree tilt step"
+grep -q -- 'tilt_absolute=-3600' "$OUT/step.commands.log" || fail "Tilt -1° did not send a one-degree tilt step"
+! grep -E -- '--set-ctrl=(pan|tilt)_absolute=-?[0-9]+$' "$OUT/step.commands.log" || fail "a step sent one axis alone (the driver fills the other from a stale value)"
 echo "ok: 1° step buttons"
 
 # ── Developer tools open, and a diagnostic read does not break the app ──

@@ -314,19 +314,28 @@ pub fn apply(device: &str, preset: &config::CameraPreset) -> Result<String, Stri
 
     // Now the move, and wait for the camera to get there before anything else can pull it away.
     let target = |name: &str| movement.iter().find(|(n, _)| n == name).map(|(_, v)| *v);
-    for (name, value) in &movement {
-        let value = match name.as_str() {
-            "pan_absolute" => backend::angles::degrees_to_raw(backend::angles::clamp_pan(backend::angles::raw_to_degrees(*value))),
-            "tilt_absolute" => backend::angles::degrees_to_raw(backend::angles::clamp_tilt(backend::angles::raw_to_degrees(*value))),
-            _ => *value,
-        };
-        match set_control(device, name, value) {
+    if let Some(zoom) = target("zoom_absolute") {
+        match set_control(device, "zoom_absolute", zoom) {
             Ok(()) => applied += 1,
-            Err(error) => errors.push(format!("{name}: {error}")),
+            Err(error) => errors.push(format!("zoom_absolute: {error}")),
         }
     }
     let pan = target("pan_absolute").map(|v| backend::angles::clamp_pan(backend::angles::raw_to_degrees(v)));
     let tilt = target("tilt_absolute").map(|v| backend::angles::clamp_tilt(backend::angles::raw_to_degrees(v)));
+    // Pan and tilt as one command: sent one at a time, the driver fills in the other axis from a stale value and
+    // the camera first heads somewhere else. An axis the preset does not have stays where the camera is.
+    if pan.is_some() || tilt.is_some() {
+        let live = get_gimbal_position(device).ok();
+        let both = (pan.or(live.map(|l| l.0)), tilt.or(live.map(|l| l.1)));
+        let result = match both {
+            (Some(p), Some(t)) => set_pan_tilt(device, p, t),
+            _ => Err("Could not read where the camera is pointing.".to_string()),
+        };
+        match result {
+            Ok(()) => applied += 1,
+            Err(error) => errors.push(format!("pan_absolute: {error}")),
+        }
+    }
     if pan.is_some() || tilt.is_some() { wait_for_position(device, pan, tilt); }
     if let Some(mode) = tracking.filter(|mode| *mode != 0) {
         match ai_mode_payload(mode).ok_or_else(|| "Unknown AI tracking mode in preset.".to_string()).and_then(|mode| set_ai_mode(device, mode)) {

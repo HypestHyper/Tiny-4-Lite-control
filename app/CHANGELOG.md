@@ -8,6 +8,10 @@
   while it was still turning (the tracking area switches the camera's gimbal tracking off and on, the return
   position and the tracking mode can take the gimbal over). The move now comes last, after every other setting;
   tracking is turned on only once the camera has arrived; and the tracking area is sent only when it changes.
+- The ±1° buttons could make the camera jump on the other axis, or further than a degree. Pan and tilt reach the
+  camera as one command, and the driver filled in the axis not being moved from the last value it was given,
+  which the joystick and tracking never update. Steps, presets and Go there now always send both, the other axis
+  where the camera really is.
 - Applying a preset just says "Applied" and its name; what it left out on purpose (the microphone or the Studio
   camera being off) goes to the log only.
 

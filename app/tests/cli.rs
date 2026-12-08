@@ -260,7 +260,9 @@ fn gimbal_steps_are_small_signed_and_bounded() {
     let sent = std::fs::read_to_string(&log).unwrap();
     // 3600 driver units are one degree.
     assert!(sent.contains("--set-ctrl=pan_absolute=3600"), "{sent}");
-    assert!(sent.contains("--set-ctrl=tilt_absolute=-7200"), "{sent}");
+    // Pan and tilt go together, so the driver never fills in the other axis from a stale value.
+    assert!(sent.contains("tilt_absolute=-7200"), "{sent}");
+    assert!(sent.lines().all(|l| !l.contains("_absolute") || (l.contains("pan_absolute=") && l.contains("tilt_absolute="))), "{sent}");
     // Nothing is sent for a step that is too big, zero, or missing.
     std::fs::remove_file(&log).unwrap();
     for args in [&["gimbal", "step", "--pan", "6"][..], &["gimbal", "step", "--tilt", "0"], &["gimbal", "step"], &["gimbal", "step", "--pan", "x"]] {

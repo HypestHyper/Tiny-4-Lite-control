@@ -548,12 +548,11 @@ pub(crate) fn step_gimbal(device: &str, control: &str, degrees: i64, min: i64, m
     // Step from where the camera really is: the position the caller shows (or the step it just sent), else a
     // fresh read. Never from the value the driver remembers: the joystick and the tracking do not update it,
     // so it is usually the centre. The live degrees and the control agree in sign.
-    let current_degrees = match from {
+    let live = get_gimbal_position(device).ok();
+    let is_pan = control == "pan_absolute";
+    let current_degrees = match from.or_else(|| live.map(|(pan, tilt)| if is_pan { pan } else { tilt })) {
         Some(degrees) => degrees.round(),
-        None => get_gimbal_position(device)
-            .map(|(pan, tilt)| if control == "pan_absolute" { pan } else { tilt })
-            .map_err(|_| "Could not read where the camera is pointing. Try again in a moment.".to_string())?
-            .round(),
+        None => return Err("Could not read where the camera is pointing. Try again in a moment.".to_string()),
     };
     // Never past the range the camera is driven over, nor past what the driver itself allows.
     let (low, high) = if control == "pan_absolute" { super::angles::pan_range() } else { super::angles::tilt_range() };
@@ -563,8 +562,29 @@ pub(crate) fn step_gimbal(device: &str, control: &str, degrees: i64, min: i64, m
     if target == super::angles::degrees_to_raw(current_degrees) {
         return Err(format!("Already at the end of the range ({}).", super::angles::format(current_degrees)));
     }
-    set_control(device, control, target)?;
+    // Pan and tilt go to the camera as one command, and the driver fills in the axis not given from the last value
+    // it was told, which the joystick and tracking never update: the camera would jump on the other axis. So the
+    // other axis is sent too, where the camera really is.
+    match live {
+        Some((pan, tilt)) => {
+            let other = super::angles::degrees_to_raw(if is_pan { super::angles::clamp_tilt(tilt) } else { super::angles::clamp_pan(pan) });
+            let (pan_raw, tilt_raw) = if is_pan { (target, other) } else { (other, target) };
+            set_pan_tilt_raw(device, pan_raw, tilt_raw)?;
+        }
+        None => set_control(device, control, target)?,
+    }
     Ok(super::angles::raw_to_degrees(target))
+}
+
+/// Pan and tilt in one command (driver units), so neither axis is filled in from a stale value.
+pub(crate) fn set_pan_tilt_raw(device: &str, pan: i64, tilt: i64) -> Result<(), String> {
+    run_v4l2(device, &format!("--set-ctrl=pan_absolute={pan},tilt_absolute={tilt}")).map(|_| ())
+}
+
+/// Pan and tilt in one command, in degrees, kept inside the gimbal limits.
+pub(crate) fn set_pan_tilt(device: &str, pan: f64, tilt: f64) -> Result<(), String> {
+    use super::angles::{clamp_pan, clamp_tilt, degrees_to_raw};
+    set_pan_tilt_raw(device, degrees_to_raw(clamp_pan(pan)), degrees_to_raw(clamp_tilt(tilt)))
 }
 /// Turn the camera to pan 0, tilt 0 (the middle of the V4L2 pan and tilt ranges). One command, so
 /// both axes start together. The camera physically turns, so callers ask the user first.
@@ -829,8 +849,7 @@ pub(crate) fn set_zone_home_here(device: &str) -> Result<((f64, f64, f64), (f64,
 pub(crate) fn go_to_zone_home(device: &str) -> Result<(), String> {
     use super::angles::{clamp_pan, clamp_tilt, degrees_to_raw};
     let (pan, tilt, zoom) = get_zone_home(device)?;
-    set_control(device, "pan_absolute", degrees_to_raw(clamp_pan(pan)))?;
-    set_control(device, "tilt_absolute", degrees_to_raw(clamp_tilt(tilt)))?;
+    set_pan_tilt_raw(device, degrees_to_raw(clamp_pan(pan)), degrees_to_raw(clamp_tilt(tilt)))?;
     set_control(device, "zoom_absolute", super::zoom::position(zoom).round() as i64)
 }
 
