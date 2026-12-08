@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Presets stopped the camera part way through its move, or sent it somewhere else: the other settings were sent
+  while it was still turning (the tracking area switches the camera's gimbal tracking off and on, the return
+  position and the tracking mode can take the gimbal over). The move now comes last, after every other setting;
+  tracking is turned on only once the camera has arrived; and the tracking area is sent only when it changes.
+- Applying a preset just says "Applied" and its name; what it left out on purpose (the microphone or the Studio
+  camera being off) goes to the log only.
+
 ## 1.0.2 (2026-11-27)
 
 ### Fixed

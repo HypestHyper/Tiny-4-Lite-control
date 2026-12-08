@@ -155,13 +155,18 @@ pub fn apply(device: &str, preset: &config::CameraPreset) -> Result<String, Stri
         .collect();
     let priority = |name: &str| match name {
         "white_balance_automatic" | "focus_automatic_continuous" | "auto_exposure" => 0,
-        "pan_absolute" | "tilt_absolute" => 2,
+        "zoom_absolute" | "pan_absolute" | "tilt_absolute" => 2,
         _ => 1,
     };
     controls.sort_by_key(|(name, _)| priority(name));
+    // The move (zoom, pan, tilt) goes last, after every other setting: a command sent while the gimbal is still
+    // turning (the tracking area switches the camera's gimbal tracking off and on, for one) can stop it part way.
+    let movement: Vec<(String, i64)> = controls.iter().filter(|(name, _)| priority(name) == 2).cloned().collect();
+    controls.retain(|(name, _)| priority(name) != 2);
 
     let mut applied = 0usize;
     let mut errors = Vec::new();
+    // Things left out on purpose (the microphone off, the Studio camera off): written to the log, not shown.
     let mut notes: Vec<String> = Vec::new();
     // The microphone's own settings need the microphone on (status byte 34, bit 4). When it is off they are left
     // as they are, and the rest of the preset still applies.
@@ -202,8 +207,8 @@ pub fn apply(device: &str, preset: &config::CameraPreset) -> Result<String, Stri
                 .ok_or_else(|| "LED brightness must be between 0 and 3.".to_string())
                 .and_then(|level| set_led_brightness(device, level))
         } else if key == "obsbot:ai_tracking_mode" {
-            ai_mode_payload(*value).ok_or_else(|| "Unknown AI tracking mode in preset.".to_string())
-                .and_then(|mode| set_ai_mode(device, mode))
+            // Turned on after the move, below.
+            continue;
         } else if key == "obsbot:vertical_tracking" {
             match *value {
                 0..=2 => set_vertical_tracking(device, *value as u8),
@@ -262,6 +267,13 @@ pub fn apply(device: &str, preset: &config::CameraPreset) -> Result<String, Stri
         } else if key == "app:tracking_area" {
             // With the preset's own area, if it has one (sent once, here).
             let end = |key: &str| preset.settings.get(key).map(|v| *v as f64 / 100.0);
+            let now = current_config();
+            let same = now.tracking_area == (*value == 1)
+                && [("app:zone_pan_low", now.zone_pan_low), ("app:zone_pan_high", now.zone_pan_high),
+                    ("app:zone_tilt_low", now.zone_tilt_low), ("app:zone_tilt_high", now.zone_tilt_high)]
+                    .iter().all(|(key, have)| end(key).is_none_or(|want| (want - have).abs() < 0.01));
+            // Unchanged: nothing is sent (setting it turns the camera's gimbal tracking off and on).
+            if same { applied += 1; continue; }
             update_config_checked(|c| {
                 c.tracking_area = *value == 1;
                 if let (Some(a), Some(b)) = (end("app:zone_pan_low"), end("app:zone_pan_high")) { c.zone_pan_low = a; c.zone_pan_high = b; }
@@ -300,6 +312,29 @@ pub fn apply(device: &str, preset: &config::CameraPreset) -> Result<String, Stri
         }
     }
 
+    // Now the move, and wait for the camera to get there before anything else can pull it away.
+    let target = |name: &str| movement.iter().find(|(n, _)| n == name).map(|(_, v)| *v);
+    for (name, value) in &movement {
+        let value = match name.as_str() {
+            "pan_absolute" => backend::angles::degrees_to_raw(backend::angles::clamp_pan(backend::angles::raw_to_degrees(*value))),
+            "tilt_absolute" => backend::angles::degrees_to_raw(backend::angles::clamp_tilt(backend::angles::raw_to_degrees(*value))),
+            _ => *value,
+        };
+        match set_control(device, name, value) {
+            Ok(()) => applied += 1,
+            Err(error) => errors.push(format!("{name}: {error}")),
+        }
+    }
+    let pan = target("pan_absolute").map(|v| backend::angles::clamp_pan(backend::angles::raw_to_degrees(v)));
+    let tilt = target("tilt_absolute").map(|v| backend::angles::clamp_tilt(backend::angles::raw_to_degrees(v)));
+    if pan.is_some() || tilt.is_some() { wait_for_position(device, pan, tilt); }
+    if let Some(mode) = tracking.filter(|mode| *mode != 0) {
+        match ai_mode_payload(mode).ok_or_else(|| "Unknown AI tracking mode in preset.".to_string()).and_then(|mode| set_ai_mode(device, mode)) {
+            Ok(()) => applied += 1,
+            Err(error) => errors.push(format!("obsbot:ai_tracking_mode: {error}")),
+        }
+    }
+
     // The Studio camera's LUT, if the preset has one. A preset never turns the Studio camera on; when it is off,
     // the LUT is left out and the rest still applies (the service picks a change up within a couple of seconds).
     if let Some(look) = preset.look.as_ref().filter(|look| look.lut.is_some()) {
@@ -319,9 +354,8 @@ pub fn apply(device: &str, preset: &config::CameraPreset) -> Result<String, Stri
     }
 
     if errors.is_empty() {
-        let mut done = format!("Applied {}.", preset.name);
-        for note in notes { done.push(' '); done.push_str(&note); }
-        Ok(done)
+        for note in &notes { eprintln!("Preset {}: {note}", preset.name); }
+        Ok(format!("Applied {}.", preset.name))
     } else {
         // The details are for us, in the terminal; the message names what did not apply.
         eprintln!("Preset {}: {applied} settings applied, {} failed: {}", preset.name, errors.len(), errors.join(" · "));
@@ -330,6 +364,23 @@ pub fn apply(device: &str, preset: &config::CameraPreset) -> Result<String, Stri
             if !names.contains(&name) { names.push(name); }
         }
         Err(format!("Some settings in {} were not applied: {}. Try again, or unplug and replug the camera.", preset.name, names.join(", ")))
+    }
+}
+
+/// Wait (up to a few seconds) until the gimbal is within a degree of where it was sent, or stops moving.
+fn wait_for_position(device: &str, pan: Option<f64>, tilt: Option<f64>) {
+    if crate::backend::ui_test_mode() { return; }
+    let start = std::time::Instant::now();
+    let mut last: Option<(f64, f64)> = None;
+    while start.elapsed() < std::time::Duration::from_secs(6) {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let Ok(now) = get_gimbal_position(device) else { continue };
+        let there = pan.is_none_or(|p| (now.0 - p).abs() <= 1.0) && tilt.is_none_or(|t| (now.1 - t).abs() <= 1.0);
+        // Stopped short (a limit, say): no point waiting longer.
+        let still = last.is_some_and(|l: (f64, f64)| (l.0 - now.0).abs() < 0.1 && (l.1 - now.1).abs() < 0.1)
+            && start.elapsed() > std::time::Duration::from_millis(900);
+        if there || still { return; }
+        last = Some(now);
     }
 }
 
